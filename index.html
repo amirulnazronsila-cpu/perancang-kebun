@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="ms">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script>
+/* The zone map is prepared beside the page, in a worker (map.js), from the moment the page starts, so the page does
+   not have to stop and do it. The page asks for the result as window.gardenMap. Where a worker cannot be started,
+   map.js is loaded as an ordinary script and does the same work on the page in short turns. */
+(function () {
+  var give, onPage = false, worker, map = null, left = -1, alive = false;
+  window.gardenMap = new Promise(function (ok) { give = ok; });
+  function workOnPage() {
+    if (onPage) return; onPage = true;
+    try { worker && worker.terminate(); } catch (e) {}
+    var s = document.createElement('script'); s.src = 'map.js';
+    s.onload = function () { window.gardenMapOnPage(give); };
+    document.head.appendChild(s);
+  }
+  try {
+    worker = new Worker('map.js');
+    worker.onmessage = function (e) {
+      var m = e.data; alive = true;
+      if (onPage) return;
+      if (m.zones) { map = m; left = m.zones.length; }        /* every path, as text */
+      else if (m.f) { map.zones[m.i].f = m.f; left--; }       /* then each zone's shape, one to a message */
+      if (left === 0) { left = -1; give(map); worker.terminate(); }
+    };
+    worker.onerror = worker.onmessageerror = workOnPage;
+    /* a worker that never says anything (some phone browsers refuse one without an error): two and a half seconds
+       after the page has loaded, stop waiting for it and do the work on the page */
+    addEventListener('load', function () { setTimeout(function () { if (!alive) workOnPage(); }, 2500); });
+  } catch (e) { workOnPage(); }
+})();
+</script>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<meta name="theme-color" content="#F2F2F0">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Kebun">
+<style>
+@font-face{font-family:Inter;font-weight:100 900;font-display:swap;src:url(fonts/inter.woff2) format("woff2")}
+@font-face{font-family:Newsreader;font-weight:200 800;font-display:swap;src:url(fonts/newsreader.woff2) format("woff2")}
+@font-face{font-family:Newsreader;font-style:italic;font-weight:200 800;font-display:swap;src:url(fonts/newsreader-italic.woff2) format("woff2")}
+:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}
+</style>
+<title>Perancang Kebun Malaysia</title>
+<meta name="description" content="Plan a vegetable, herb and flower garden. Find your Malaysian growing region by postcode, choose plants, and get planting dates, a bed drawn to scale and a care guide.">
+<style>
+/* The paper's tooth on the sage cards. The page's own rule draws it with a live noise filter over the whole card,
+   which Safari works out again for the whole card every time anything on the card is redrawn. Here the same noise,
+   from the same filter, is drawn once into a small square picture and that picture is laid over the card like tiles.
+   If the picture cannot be made, the class grain-live puts the page's own rule back. */
+html:not(.grain-live) .ground::before{filter:none}
+html.grain-set:not(.grain-live) .ground::before{background-image:var(--grain);background-size:var(--grain-side) var(--grain-side);background-repeat:repeat}
+/* iPhone and iPad zoom the whole page in when a text box with letters under 16px is tapped, and leave it zoomed.
+   The plant search box was 15px. On those devices only, it is 16px. */
+@supports (-webkit-touch-callout: none) { html .tab-searchbox input { font-size: 16px; } }
+/* On a phone the page is drawn edge to edge, and the artifact's outer shell starts it below the Claude app's top bar
+   (padding on the root, by env(safe-area-inset-top)). That is right until the page is scrolled: the bars that stick
+   to the top of the screen (the one with the Back button, the plant list beside the plan, the bar over a guide)
+   stuck at the very top, under the app's bar. Each now reaches up behind that bar and keeps what it holds below it.
+   Where there is nothing to keep clear of, env(safe-area-inset-top) is 0 and these three rules change nothing. */
+html .cp-top{margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:calc(8px + env(safe-area-inset-top,0px))}
+html .plan-sidebar{margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:env(safe-area-inset-top,0px)}
+div[style*="position: sticky"][style*="z-index: 5"]{margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:calc(12px + env(safe-area-inset-top,0px)) !important}
+</style>
+<script>
+(function () {
+  var SIDE = 256, FINE = 0.82, root = document.documentElement, held = null, turn = 0;
+  function live() { root.classList.add('grain-live'); }
+  function show(url) {
+    root.style.setProperty('--grain', 'url("' + url + '")'); root.style.setProperty('--grain-side', SIDE + 'px');
+    root.classList.add('grain-set');
+    if (held && held !== url && held.slice(0, 5) === 'blob:') URL.revokeObjectURL(held);
+    held = url;
+  }
+  /* a picture address is only used once a picture has really loaded from it */
+  function tryUrl(url, my, otherwise) { var t = new Image(); t.onload = function () { if (my === turn) show(url); }; t.onerror = otherwise; t.src = url; }
+  /* the drawn square, kept as a picture the page can lay like tiles */
+  function keep(c, my, otherwise) {
+    var asText = function () { try { tryUrl(c.toDataURL('image/png'), my, otherwise); } catch (e) { otherwise(); } };
+    try {
+      if (c.toBlob && window.URL && URL.createObjectURL) c.toBlob(function (b) { if (b) tryUrl(URL.createObjectURL(b), my, asText); else asText(); }, 'image/png');
+      else asText();
+    } catch (e) { asText(); }
+  }
+  /* is what the browser drew really the noise: solid, grey, and varied? (a browser that left the filter out
+     draws a flat square, which laid over the card would darken it) */
+  function sound(c) {
+    var d = c.getContext('2d').getImageData(0, 0, 32, 32).data, lo = 255, hi = 0, i;
+    for (i = 0; i < d.length; i += 4) {
+      if (d[i + 3] < 250 || Math.abs(d[i] - d[i + 1]) > 3 || Math.abs(d[i] - d[i + 2]) > 3) return false;
+      if (d[i] < lo) lo = d[i]; if (d[i] > hi) hi = d[i];
+    }
+    return hi - lo > 60;
+  }
+  /* first way: the page's own filter, drawn once by the browser. In the screen's own pixels: the noise is the page's,
+     with its fineness divided by the screen's sharpness, so each screen pixel gets the value the live filter gives it */
+  function byFilter(n, my, otherwise) {
+    try {
+      var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + n + '" height="' + n + '">' +
+        '<filter id="g" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">' +
+        '<feTurbulence type="fractalNoise" baseFrequency="' + (FINE * SIDE / n) + '" numOctaves="2" seed="7" stitchTiles="stitch" result="noise"/>' +
+        '<feColorMatrix in="noise" type="matrix" values="1.5 0 0 0 -0.25  1.5 0 0 0 -0.25  1.5 0 0 0 -0.25  0 0 0 0 1"/></filter>' +
+        '<rect width="' + n + '" height="' + n + '" filter="url(#g)"/></svg>';
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var c = document.createElement('canvas'); c.width = c.height = n;
+          c.getContext('2d').drawImage(img, 0, 0, n, n);
+          if (sound(c)) keep(c, my, otherwise); else otherwise();
+        } catch (e) { otherwise(); }
+      };
+      img.onerror = otherwise;
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    } catch (e) { otherwise(); }
+  }
+  /* second way, for a browser that will not draw a filter into a picture: the same noise worked out here, by the
+     method the filter is defined by (SVG's feTurbulence: fractal noise, two octaves, seed 7, stitched), then the
+     filter's second step (grey = 1.5 x red - 0.25). A few milliseconds at a time, so the page stays free. */
+  function byHand(n, my, otherwise) {
+    try {
+      var B = 256, lat = new Uint16Array(B + B + 2), gx = new Float64Array(B + B + 2), gy = new Float64Array(B + B + 2), seed = 7, i, j, k, x, y, s;
+      var rnd = function () { seed = 16807 * (seed % 127773) - 2836 * Math.floor(seed / 127773); if (seed <= 0) seed += 2147483647; return seed; };
+      for (k = 0; k < 4; k++) for (i = 0; i < B; i++) {
+        x = ((rnd() % (B + B)) - B) / B; y = ((rnd() % (B + B)) - B) / B;
+        if (k === 0) { lat[i] = i; s = Math.sqrt(x * x + y * y) || 1; gx[i] = x / s; gy[i] = y / s; }   /* the grey comes from the red channel alone */
+      }
+      for (i = B - 1; i > 0; i--) { k = lat[i]; j = rnd() % B; lat[i] = lat[j]; lat[j] = k; }
+      for (i = 0; i < B + 2; i++) { lat[B + i] = lat[i]; gx[B + i] = gx[i]; gy[B + i] = gy[i]; }
+      var f = FINE * SIDE / n, lo = Math.floor(n * f) / n, hi = Math.ceil(n * f) / n;
+      f = (lo && f / lo < hi / f) ? lo : hi;                       /* a whole number of cells across the square, so its edges meet */
+      var cells = Math.floor(n * f + 0.5), wrap = 4096 + cells;
+      var noise = function (vx, vy, wr, w) {
+        var t = vx + 4096, x0 = t | 0, x1 = x0 + 1, rx0 = t - x0, rx1 = rx0 - 1;
+        t = vy + 4096; var y0 = t | 0, y1 = y0 + 1, ry0 = t - y0, ry1 = ry0 - 1;
+        if (x0 >= wr) x0 -= w; if (x1 >= wr) x1 -= w; if (y0 >= wr) y0 -= w; if (y1 >= wr) y1 -= w;
+        x0 &= 255; x1 &= 255; y0 &= 255; y1 &= 255;
+        var a = lat[x0], b = lat[x1], b00 = lat[a + y0], b10 = lat[b + y0], b01 = lat[a + y1], b11 = lat[b + y1];
+        var sx = rx0 * rx0 * (3 - 2 * rx0), sy = ry0 * ry0 * (3 - 2 * ry0);
+        var u = rx0 * gx[b00] + ry0 * gy[b00], v = rx1 * gx[b10] + ry0 * gy[b10], top = u + sx * (v - u);
+        u = rx0 * gx[b01] + ry1 * gy[b01]; v = rx1 * gx[b11] + ry1 * gy[b11];
+        return top + sy * (u + sx * (v - u) - top);
+      };
+      var c = document.createElement('canvas'); c.width = c.height = n;
+      var ctx = c.getContext('2d'), pic = ctx.createImageData(n, n), d = pic.data, row = 0;
+      var now = function () { return window.performance && performance.now ? performance.now() : +new Date(); };
+      var some = function () {
+        try {
+          if (my !== turn) return;
+          for (var t0 = now(); row < n && now() - t0 < 6; row++) {
+            for (var px = 0, o = row * n * 4, vy = (row + 1) * f; px < n; px++, o += 4) {   /* counted from 1, as the filter counts */
+              var vx = (px + 1) * f, sum = noise(vx, vy, wrap, cells) + noise(2 * vx, 2 * vy, 2 * wrap - 4096, 2 * cells) / 2;
+              var red = Math.round(Math.max(0, Math.min(1, (sum + 1) / 2)) * 255);
+              d[o] = d[o + 1] = d[o + 2] = Math.round(1.5 * red - 63.75); d[o + 3] = 255;
+            }
+          }
+          if (row < n) return setTimeout(some, 0);
+          ctx.putImageData(pic, 0, 0);
+          keep(c, my, otherwise);
+        } catch (e) { otherwise(); }
+      };
+      some();
+    } catch (e) { otherwise(); }
+  }
+  function make() {
+    try {
+      var my = ++turn, scale = Math.max(1, Math.min(4, window.devicePixelRatio || 1)), n = Math.round(SIDE * scale);
+      byFilter(n, my, function () { byHand(n, my, live); });
+      /* a different zoom or screen: draw the picture again at the new sharpness */
+      if (window.matchMedia) { var q = matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)'), again = function () { q.removeEventListener && q.removeEventListener('change', again); make(); }; q.addEventListener && q.addEventListener('change', again); }
+    } catch (e) { live(); }
+  }
+  make();
+})();
+</script>
+<style>html,body{margin:0;background:#F2F2F0;color:#1D1D1F}
+/* The sown icons. Each line of an icon is a row of small round dots: a dotted line whose dashes have no length and
+   round ends, one dot to a step. Where the icon's control is pointed at, pressed, focused or chosen, the dots lengthen
+   along the line until they meet and the line takes the icon's own weight; then the icon's own outline takes over. */
+.sown{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:calc(var(--d)*1px);stroke-dasharray:0 1;stroke-dashoffset:0;
+  transition:stroke-dasharray .56s cubic-bezier(.2,.45,.7,.85),stroke-dashoffset .56s cubic-bezier(.2,.45,.7,.85),stroke-width .56s ease,opacity 0s}
+.sown circle{fill:currentColor;stroke:none}
+.sown .late{opacity:0;transition:opacity .2s ease}
+.sown-line{opacity:0;transition:opacity .14s ease}
+:is(:is(button:not(:disabled),a,summary,label):is(:active,:focus-visible),[aria-current="page"],[aria-pressed="true"],[aria-expanded="true"],details[open]>summary,.ask-pill:has(input[placeholder]:not(:placeholder-shown)),label.ask-pill:focus-within,.size-slider:is(:active,:focus-within)) .sown,
+.ask-pill:focus-within .mark .sown{stroke-dasharray:1 0;stroke-dashoffset:.5;stroke-width:calc(var(--w)*1px);opacity:0;
+  transition:stroke-dasharray .5s cubic-bezier(.3,.15,.8,.55),stroke-dashoffset .5s cubic-bezier(.3,.15,.8,.55),stroke-width .5s ease,opacity 0s .6s}
+:is(:is(button:not(:disabled),a,summary,label):is(:active,:focus-visible),[aria-current="page"],[aria-pressed="true"],[aria-expanded="true"],details[open]>summary,.ask-pill:has(input[placeholder]:not(:placeholder-shown)),label.ask-pill:focus-within,.size-slider:is(:active,:focus-within)) .sown .late,
+.ask-pill:focus-within .mark .sown .late{opacity:1;transition:opacity .3s ease .2s}
+:is(:is(button:not(:disabled),a,summary,label):is(:active,:focus-visible),[aria-current="page"],[aria-pressed="true"],[aria-expanded="true"],details[open]>summary,.ask-pill:has(input[placeholder]:not(:placeholder-shown)),label.ask-pill:focus-within,.size-slider:is(:active,:focus-within)) .sown-line,
+.ask-pill:focus-within .mark .sown-line{opacity:1;transition:opacity .14s ease .46s}
+@media (hover:hover) and (pointer:fine){
+:is(button:not(:disabled),a,summary,label,.size-slider):hover .sown{stroke-dasharray:1 0;stroke-dashoffset:.5;stroke-width:calc(var(--w)*1px);opacity:0;
+  transition:stroke-dasharray .5s cubic-bezier(.3,.15,.8,.55),stroke-dashoffset .5s cubic-bezier(.3,.15,.8,.55),stroke-width .5s ease,opacity 0s .6s}
+:is(button:not(:disabled),a,summary,label,.size-slider):hover .sown .late{opacity:1;transition:opacity .3s ease .2s}
+:is(button:not(:disabled),a,summary,label,.size-slider):hover .sown-line{opacity:1;transition:opacity .14s ease .46s}
+}
+/* An icon that comes onto the page already chosen is drawn in from its dots. */
+@starting-style{
+:is([aria-current="page"],[aria-pressed="true"],[aria-expanded="true"],details[open]>summary) .sown{stroke-dasharray:0 1;stroke-dashoffset:0;stroke-width:calc(var(--d)*1px);opacity:1}
+:is([aria-current="page"],[aria-pressed="true"],[aria-expanded="true"],details[open]>summary) .sown .late,
+:is([aria-current="page"],[aria-pressed="true"],[aria-expanded="true"],details[open]>summary) .sown-line{opacity:0}
+}
+@media (prefers-reduced-motion:reduce){.sown,.sown .late,.sown-line{transition:none!important}}
+</style>
+<style>
+/* The potting shed (the game, grow.js) is fetched the first time it is wanted. Until it arrives its place says so. */
+.gg-host:empty::before{content:"Opening the potting shed\2026";display:block;padding:28px 0;font:15px "Inter",-apple-system,BlinkMacSystemFont,sans-serif;color:#6E6E73}
+.cp-root .gg-host{padding:4px 0 12px}
+/* The toast on the first screen: a small film of a zinnia growing from seed (pics/film.webp, every frame in one
+   picture) and a button that opens the game. Where the bar at the foot of the page has room it sits inside the bar;
+   on a phone it floats just above the bar, and can be put away. Nothing on the page moves to make room for it. */
+.gg-toast{position:fixed;z-index:19;right:12px;width:calc(100% - 24px);bottom:84px;display:flex;align-items:center;height:64px;border-radius:18px;background:#fff;color:#1D1D1F;font:14px/1.3 "Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;box-shadow:0 0 0 1px rgba(29,29,31,.06),0 2px 6px rgba(29,29,31,.06),0 18px 38px -12px rgba(20,40,24,.34);opacity:0;transform:translateY(20px) scale(.97);transition:opacity .3s ease,transform .55s cubic-bezier(.2,.9,.25,1.12),width .45s cubic-bezier(.3,.8,.2,1),right .45s cubic-bezier(.3,.8,.2,1);pointer-events:none;-webkit-tap-highlight-color:transparent}
+.gg-toast.in{opacity:1;transform:none;pointer-events:auto}
+.gg-toast.in.typing:not(.dock),.gg-toast.in.under{opacity:0;transform:translateY(20px);pointer-events:none;transition:opacity .2s ease,transform .3s ease}
+.gg-toast span,.gg-toast i{display:block;font-style:normal}
+.gg-toast-go{flex:1 1 auto;min-width:0;height:100%;display:flex;align-items:center;gap:12px;margin:0;padding:0 6px 0 0;border:0;border-radius:18px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.gg-film{flex:none;position:relative;width:96px;height:64px;overflow:hidden;border-radius:18px 0 0 18px;background:#4A3628}
+.gg-film i{position:absolute;top:0;left:0;width:400%;height:400%;background:url(pics/film.webp) 0 0/200% 100% no-repeat;-webkit-backface-visibility:hidden;backface-visibility:hidden}
+.gg-film .b{background-position:100% 0;opacity:0}
+.gg-film .c{width:100%;height:100%;background-size:800% 400%;opacity:0}
+.gg-film .a{animation:gg-fa 9.2s step-end infinite}.gg-film .b{animation:gg-fb 9.2s step-end infinite,gg-fo 9.2s linear infinite}.gg-film .c{animation:gg-fc 9.2s linear infinite}
+@keyframes gg-fa{0%{transform:translate(0,0)}5.199%{transform:translate(-25%,0)}13.569%{transform:translate(-50%,0)}18.261%{transform:translate(-75%,0)}21.431%{transform:translate(0,-25%)}24.221%{transform:translate(-25%,-25%)}27.011%{transform:translate(-50%,-25%)}29.801%{transform:translate(-75%,-25%)}32.717%{transform:translate(0,-50%)}35.761%{transform:translate(-25%,-50%)}39.185%{transform:translate(-50%,-50%)}42.862%{transform:translate(-75%,-50%)}47.047%{transform:translate(0,-75%)}51.866%{transform:translate(-25%,-75%)}58.08%{transform:translate(-50%,-75%)}66.703%{transform:translate(-75%,-75%)}}
+@keyframes gg-fb{0%{transform:translate(0,0)}9.638%{transform:translate(-25%,0)}16.359%{transform:translate(-50%,0)}19.909%{transform:translate(-75%,0)}22.826%{transform:translate(0,-25%)}25.616%{transform:translate(-25%,-25%)}28.406%{transform:translate(-50%,-25%)}31.196%{transform:translate(-75%,-25%)}34.239%{transform:translate(0,-50%)}37.409%{transform:translate(-25%,-50%)}40.96%{transform:translate(-50%,-50%)}44.891%{transform:translate(-75%,-50%)}49.33%{transform:translate(0,-75%)}54.783%{transform:translate(-25%,-75%)}62.138%{transform:translate(-50%,-75%)}71.395%{transform:translate(-75%,-75%)}}
+@keyframes gg-fo{0%{opacity:0}0.326%{opacity:0}4.873%{opacity:1}5.525%{opacity:1}9.312%{opacity:0}9.964%{opacity:0}13.243%{opacity:1}13.895%{opacity:1}16.033%{opacity:0}16.685%{opacity:0}17.935%{opacity:1}18.587%{opacity:1}19.583%{opacity:0}20.236%{opacity:0}21.105%{opacity:1}21.757%{opacity:1}22.5%{opacity:0}23.152%{opacity:0}23.895%{opacity:1}24.547%{opacity:1}25.29%{opacity:0}25.942%{opacity:0}26.685%{opacity:1}27.337%{opacity:1}28.08%{opacity:0}28.732%{opacity:0}29.475%{opacity:1}30.127%{opacity:1}30.87%{opacity:0}31.522%{opacity:0}32.391%{opacity:1}33.043%{opacity:1}33.913%{opacity:0}34.565%{opacity:0}35.435%{opacity:1}36.087%{opacity:1}37.083%{opacity:0}37.736%{opacity:0}38.859%{opacity:1}39.511%{opacity:1}40.634%{opacity:0}41.286%{opacity:0}42.536%{opacity:1}43.188%{opacity:1}44.565%{opacity:0}45.217%{opacity:0}46.721%{opacity:1}47.373%{opacity:1}49.004%{opacity:0}49.656%{opacity:0}51.54%{opacity:1}52.192%{opacity:1}54.457%{opacity:0}55.109%{opacity:0}57.754%{opacity:1}58.406%{opacity:1}61.812%{opacity:0}62.464%{opacity:0}66.377%{opacity:1}67.029%{opacity:1}71.069%{opacity:0}71.721%{opacity:0}75.761%{opacity:1}100%{opacity:1}}
+@keyframes gg-fc{0%{opacity:1}0.87%{opacity:1}4.565%{opacity:0}89.13%{opacity:0}99.13%{opacity:1}100%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.gg-film .a,.gg-film .c{animation:none}.gg-film .b{animation:none;opacity:1;transform:translate(-75%,-75%)}}
+.gg-toast-tx{flex:1 1 auto;min-width:0}
+.gg-toast-eye{font-size:10.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#2F6F4E;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gg-toast-h u{text-decoration:none}
+.gg-toast-h{margin-top:2px;font-family:"Newsreader",Georgia,serif;font-size:17px;line-height:1.15;letter-spacing:-.005em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gg-toast-play{flex:none;width:40px;height:40px;border-radius:50%;background:#2F6F4E;color:#fff;display:grid!important;place-items:center;padding-left:2px;box-shadow:0 1px 0 rgba(255,255,255,.18) inset,0 6px 14px -6px rgba(47,111,78,.8);transition:transform .18s cubic-bezier(.2,.7,.2,1),background .15s ease}
+.gg-toast-x{flex:none;width:30px;height:30px;margin:0 6px 0 0;padding:0;border:0;border-radius:50%;background:none;color:#8E8E93;display:grid;place-items:center;cursor:pointer;position:relative}
+.gg-toast-x::before{content:"";position:absolute;inset:-9px -6px -9px -4px}
+.gg-toast-go:focus-visible,.gg-toast-x:focus-visible{outline:2px solid #2F6F4E;outline-offset:2px}
+.gg-toast-go:active .gg-toast-play{transform:scale(.93)}
+@media (hover:hover){.gg-toast-go:hover .gg-toast-play{background:#245A3F;transform:scale(1.07)}.gg-toast-x:hover{background:rgba(118,118,128,.14);color:#1D1D1F}}
+@media (max-width:429px){.gg-toast-h u{display:none}}
+@media (min-width:560px){.gg-toast{right:calc(50% - 190px);width:380px}}
+/* once the page is scrolled the floating toast shrinks to its film, with the Play mark on it; back at the top it opens out again */
+.gg-toast.mini:not(.dock){right:12px;width:96px}
+.gg-toast.mini:not(.dock) .gg-toast-tx,.gg-toast.mini:not(.dock) .gg-toast-x{display:none}
+.gg-toast.mini:not(.dock) .gg-film{border-radius:18px}
+.gg-toast.mini:not(.dock) .gg-toast-go{padding:0}
+.gg-toast.mini:not(.dock) .gg-toast-play{position:absolute;right:6px;bottom:6px;width:26px;height:26px;box-shadow:0 0 0 2px #fff,0 2px 6px rgba(8,18,10,.4)}
+.gg-toast.mini:not(.dock) .gg-toast-play svg{width:12px;height:12px}
+.gg-toast.dock{z-index:21;left:0;right:auto;height:52px;border-radius:16px;box-shadow:0 0 0 1px rgba(29,29,31,.07),0 1px 2px rgba(29,29,31,.05);transform:translateY(8px)}
+.gg-toast.dock.in{transform:none}
+.gg-toast.dock .gg-film{width:78px;height:52px;border-radius:16px 0 0 16px}
+.gg-toast.dock .gg-toast-go{padding-right:8px;border-radius:16px}
+.gg-toast.dock .gg-toast-play{width:36px;height:36px}
+.gg-toast.dock .gg-toast-x{display:none}
+html.gg-tf .setup-root::after{content:"";display:block;height:76px}
+@media (prefers-reduced-motion:reduce){.gg-toast,.gg-toast.in.typing:not(.dock),.gg-toast.in.under{transition:opacity .2s ease;transform:none}.gg-toast-play{transition:none}}
+
+/* The banner at the top of the planner page keeps its place from the first paint; banner.js (its styles and code,
+   fetched apart so the first screen does not carry them) fills it. */
+.gg-bnhost{container-type:inline-size;min-height:80px;--bl:12px;--br:12px}
+.cp-root .gg-bnhost{margin:0 -12px}
+.plan-main>.gg-bnhost{flex:none;width:100%;max-width:calc(1040px + 2 * clamp(12px,3vw,24px));margin:0 auto -8px;box-sizing:border-box;--bl:clamp(12px,3vw,24px);--br:clamp(12px,3vw,24px)}
+
+/* The open row under a plant in the list: its picture from the game (press it to play), the four facts, the notes, the tips. */
+.pd{padding:6px 0 14px 12px}
+.pd-top{display:grid;grid-template-columns:104px minmax(0,1fr);column-gap:16px;align-items:stretch}
+.gg-pic{position:relative;display:block;width:104px;height:132px;padding:0;border:0;border-radius:14px;overflow:hidden;cursor:pointer;background:linear-gradient(180deg,#E9F0E2 0%,#C5D8BA 46%,#86A67C 78%,#566F52 100%);box-shadow:0 1px 2px rgba(29,29,31,.10);font:600 12.5px/1 "Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1F5A3D;-webkit-tap-highlight-color:transparent}
+.gg-pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;transition:transform .5s cubic-bezier(.2,.7,.2,1)}
+.gg-pic span{position:absolute;left:6px;right:6px;bottom:6px;height:28px;border-radius:999px;background:rgba(255,255,255,.94);display:flex;align-items:center;justify-content:center;gap:6px;box-shadow:0 1px 3px rgba(16,32,20,.18);transition:background .2s ease,color .2s ease}
+.gg-pic:focus-visible{outline:2px solid #2F6F4E;outline-offset:2px}
+@media (hover:hover){.gg-pic:hover img{transform:scale(1.04)}.gg-pic:hover span{background:#2F6F4E;color:#fff}}
+.pd-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:1fr 1fr;min-width:0}
+.pd-facts>div{display:flex;flex-direction:column;justify-content:center;gap:7px;min-width:0;padding:0 0 0 2px}
+.pd-facts>div:nth-child(-n+2){border-bottom:1px solid rgba(29,29,31,.10)}
+.pd-facts>div:nth-child(even){padding-left:12px}
+.pd-facts b{font-size:15px;font-weight:400;line-height:1.25;color:#1D1D1F}
+.pd-facts span{display:flex;align-items:center;gap:5px;font-size:12px;line-height:1.2;color:#6E6E73}
+.pd-notes{margin-top:12px}.pd-notes:empty{display:none}.pd-notes p{font-size:14px!important;line-height:1.42!important}.pd-notes p:last-child{margin-bottom:0!important}
+.pd-tips{list-style:none;margin:12px 0 0;padding:0;font-size:14px;line-height:1.42;color:#6E6E73;text-wrap:pretty}
+.pd-tips li{position:relative;padding-left:14px;margin:0 0 5px}.pd-tips li:last-child{margin-bottom:0}
+.pd-tips li::before{content:"";position:absolute;left:2px;top:.62em;width:4px;height:4px;border-radius:50%;background:currentColor;opacity:.6}
+@media (prefers-reduced-motion:reduce){.gg-pic img,.gg-pic span{transition:none}}
+
+/* The plan page, "After that": where the page is one long column (the Plan tab on a phone or tablet), the jobs are
+   a row of cards that scrolls sideways; in a narrow desktop window they are two columns. Nothing is taken out. */
+@media (max-width:899px),(max-width:1159px) and (hover:none){
+ ol.jobs{display:flex;gap:10px;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x proximity;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;margin:8px -20px 0!important;padding:0 20px 12px!important;scroll-padding:0 20px}
+ ol.jobs>li.job-row{flex:0 0 auto;width:min(74%,212px);scroll-snap-align:start;grid-template-columns:minmax(0,1fr) 44px;grid-template-rows:44px auto;align-content:start;align-items:start!important;gap:0 4px!important;min-height:0!important;border-top:0!important;border-radius:16px;padding:4px 4px 12px 14px;background:#F5F5F3;box-shadow:none!important}
+ ol.jobs>li.job-row:has([aria-expanded="true"]){width:min(88%,360px)}
+ ol.jobs>li.job-row>span:first-child{grid-column:1;grid-row:1;align-self:center;font-size:15px}
+ ol.jobs>li.job-row>a{grid-column:2;grid-row:1}
+ ol.jobs>li.job-row>:nth-child(2){grid-column:1/-1;grid-row:2;min-height:2.6em!important;padding:0 10px 0 0!important;font-size:15px!important;line-height:1.3!important;align-items:flex-start!important}
+ ol.jobs>li.job-row>:nth-child(n+4){grid-column:1/-1!important;grid-row:3;padding-right:10px}
+}
+@media (max-width:1159px) and (hover:none){ol.jobs{scrollbar-width:none}ol.jobs::-webkit-scrollbar{display:none}}
+@media (min-width:980px) and (max-width:1159px) and (hover:hover){
+ ol.jobs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:32px;align-items:start}
+ ol.jobs>li.job-row:nth-child(2){border-top:none!important}
+}
+
+/* The care guide: "Watch it grow" sits on the "How to grow" line. */
+.gg-how{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 8px}
+.gg-watch{display:inline-flex;align-items:center;gap:7px;min-height:36px;padding:0 14px 0 12px;border:0;border-radius:999px;background:rgba(118,118,128,.12);color:#1D1D1F;font:500 14px/1 "Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;cursor:pointer}
+.gg-watch:focus-visible{outline:2px solid #2F6F4E;outline-offset:2px}
+</style>
+<script>
+/* window.gardenGame(fn) calls fn with the game once grow.js is in. Nothing of the game is loaded before someone asks. */
+window.gardenGame = function (fn) {
+  var w = window;
+  if (w.GardenGame) return fn(w.GardenGame);
+  (w.__ggq = w.__ggq || []).push(fn);
+  if (w.__ggl) return; w.__ggl = 1;
+  w.__gardenGameReady = function (g) { var q = w.__ggq; w.__ggq = []; q.forEach(function (f) { try { f(g); } catch (e) {} }); };
+  var s = document.createElement('script'); s.src = 'grow.js';
+  s.onerror = function () { w.__ggl = 0; s.remove(); };      /* a failed fetch can be tried again by asking again */
+  document.head.appendChild(s);
+};
+
+/* window.ggToast(true) while the first screen is up, window.ggToast(false) when it goes: the small film and Play
+   button described above. It waits for the page to settle and for its picture, then comes in. */
+(function () {
+  var w = window, d = document, el = null, want = false, timer = 0, mo = null, raf = 0, KEY = 'garden-game-toast';
+  var put = function () { try { return localStorage.getItem(KEY) === 'away'; } catch (e) { return false; } };
+  var svg = function (p, s) { return '<svg viewBox="0 0 20 20" width="' + s + '" height="' + s + '" aria-hidden="true">' + p + '</svg>'; };
+  function place() {                       /* inside the bar where there is room between its buttons, otherwise above it */
+    raf = 0; if (!el) return;
+    var bar = d.querySelector('footer.app-bar'), vw = d.documentElement.clientWidth, dock = false, s = el.style;
+    if (bar) {
+      var br = bar.getBoundingClientRect(), a = bar.querySelector('summary'), kids = bar.querySelectorAll(':scope > button'), L = a ? a.getBoundingClientRect().right : br.left, R = br.right;
+      for (var i = 0; i < kids.length; i++) R = Math.min(R, kids[i].getBoundingClientRect().left);
+      var room = R - L - 40, wd = Math.min(room, 372), pb = parseFloat(getComputedStyle(bar).paddingBottom) || 10;
+      if (room >= 300) { dock = true; var x = (vw - wd) / 2; x = Math.max(L + 20, Math.min(x, R - 20 - wd)); s.left = Math.round(x) + 'px'; s.width = Math.round(wd) + 'px'; s.bottom = pb + 'px'; }
+      else { s.left = s.width = ''; s.bottom = Math.round(br.height + 10) + 'px'; }
+    }
+    el.classList.toggle('dock', dock); d.documentElement.classList.toggle('gg-tf', !dock); mini();
+  }
+  var sr = 0, mini = function () { sr = 0; if (el) el.classList.toggle('mini', (w.pageYOffset || 0) > 140); }, scrolled = function () { if (!sr) sr = requestAnimationFrame(mini); };
+  var ask = function () { if (!raf) raf = requestAnimationFrame(place); };
+  var typing = function (e) { var t = e.target, on = e.type === 'focusin' && t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) && !/^(checkbox|radio|range|button|submit)$/.test(t.type || ''); if (el) el.classList.toggle('typing', on); };
+  function show() {
+    if (!want || el || put()) return;
+    el = d.createElement('div'); el.className = 'gg-toast'; el.setAttribute('role', 'region'); el.setAttribute('aria-label', 'New: a growing game');
+    el.innerHTML = '<button type="button" class="gg-toast-go" aria-label="Play the growing game. Grow a zinnia from seed in two minutes.">' +
+      '<span class="gg-film" aria-hidden="true"><i class="a"></i><i class="b"></i><i class="c"></i></span>' +
+      '<span class="gg-toast-tx"><span class="gg-toast-eye">New game · 2 min</span><span class="gg-toast-h">Grow a zinnia<u> from seed</u></span></span>' +
+      '<span class="gg-toast-play">' + svg('<path d="M6.6 4.3v11.4a.9.9 0 0 0 1.38.76l9-5.7a.9.9 0 0 0 0-1.52l-9-5.7a.9.9 0 0 0-1.38.76z" fill="currentColor"/>', 17) + '</span></button>' +
+      '<button type="button" class="gg-toast-x" aria-label="Put this away">' + svg('<path d="M5.5 5.5l9 9M14.5 5.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>', 14) + '</button>';
+    el.firstChild.onclick = function () { w.gardenGame(function (g) { g.open('zinnia'); }); };
+    el.lastChild.onclick = function () { try { localStorage.setItem(KEY, 'away'); } catch (e) {} hide(); };
+    d.body.appendChild(el); place();
+    w.addEventListener('resize', ask); w.addEventListener('scroll', scrolled, { passive: true }); d.addEventListener('focusin', typing); d.addEventListener('focusout', typing);
+    if (w.MutationObserver) { mo = new MutationObserver(function () { if (el) el.classList.toggle('under', !!d.querySelector('.gg-game')); }); mo.observe(d.body, { childList: true }); }
+    requestAnimationFrame(function () { requestAnimationFrame(function () { if (el) el.classList.add('in'); }); });
+  }
+  function hide() {
+    var e = el; if (!e) return; el = null;
+    w.removeEventListener('resize', ask); w.removeEventListener('scroll', scrolled); d.removeEventListener('focusin', typing); d.removeEventListener('focusout', typing); if (mo) { mo.disconnect(); mo = null; }
+    e.classList.remove('in'); d.documentElement.classList.remove('gg-tf'); setTimeout(function () { e.remove(); }, 600);
+  }
+  w.ggToast = function (on) {
+    want = !!on; clearTimeout(timer); timer = 0;
+    if (!want) { hide(); return; }
+    if (el || put()) return;
+    timer = setTimeout(function () { timer = 0; var im = new Image(); im.onload = show; im.src = 'pics/film.webp'; }, d.readyState === 'complete' ? 900 : 1500);
+  };
+})();
+
+/* window.ggBanner(host, go): the banner at the top of the planner page. Its code is banner.js, fetched a moment after
+   the page has loaded, or at once if the planner is opened first. Returns what undoes it. */
+window.ggBannerLoad = function () {
+  var w = window; if (w.__ggbl) return; w.__ggbl = 1;
+  var s = document.createElement('script'); s.src = 'banner.js';
+  s.onload = function () { var q = w.__ggbq || []; w.__ggbq = []; q.forEach(function (f) { f(); }); };
+  s.onerror = function () { w.__ggbl = 0; s.remove(); };
+  document.head.appendChild(s);
+};
+window.ggBanner = function (host, go) {
+  var w = window, off = null, dead = false, run = function () { if (!dead && w.__ggBanner) off = w.__ggBanner(host, go); };
+  if (w.__ggBanner) run(); else { (w.__ggbq = w.__ggbq || []).push(run); w.ggBannerLoad(); }
+  return function () { dead = true; if (off) off(); };
+};
+(function () { var go = function () { setTimeout(window.ggBannerLoad, 2500); }; if (document.readyState === 'complete') go(); else window.addEventListener('load', go); })();
+</script>
+</head>
+<body>
+<div id="root"></div>
+<script src="title.js"></script>
+<script src="app.js"></script>
+<script src="pwa.js"></script>
+</body>
+</html>
